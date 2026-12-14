@@ -1,0 +1,9 @@
+[package]
+name = "raymodelgate"
+version = "0.1.0"
+raylang = "1.27.134"
+
+[dependencies]
+net = "^0.18.3"
+llm = "^0.2.2"
+db = "^0.13.0"

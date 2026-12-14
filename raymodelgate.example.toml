@@ -1,0 +1,45 @@
+# raymodelgate — example configuration. Copy it to raymodelgate.toml (git-ignored) and adjust.
+# The prices below are PLACEHOLDERS: put your provider's current price list (USD per million tokens).
+
+[server]
+host = "127.0.0.1"
+port = 4100
+db = "raymodelgate.db"
+# statsd = "127.0.0.1:8125"          # raystat; per request: requests, cost_micros, latency, tokens_out
+# admin_token_sha256 = "…"           # GET /admin/usage; generate one with `raymodelgate token admin`
+
+# Where the models really live. `preset` is an `llm` preset (anthropic, openai, openrouter, groq,
+# deepseek, mistral, xai, gemini, ollama, lmstudio); without one, give dialect + base_url.
+# The key is read from the environment variable `key_env` at each request; "" = no key.
+[upstreams.anthropic]
+preset = "anthropic"
+
+[upstreams.openrouter]
+preset = "openrouter"
+
+[upstreams.ollama]
+preset = "ollama"
+
+# What the apps may ask for. `route` is tried in order: a 408, 429 or 5xx, a connection error or
+# a missing key moves on to the next hop. "<upstream>:" keeps the name the client asked for.
+[models."claude-opus-5-5"]
+route = ["anthropic:"]
+price_in = 0.0
+price_out = 0.0
+price_cached = 0.0
+# price_cache_write defaults to 1.25 × price_in
+
+[models."gpt-5.1"]
+route = ["openrouter:openai/gpt-5.1"]
+price_in = 0.0
+price_out = 0.0
+
+[models.local]
+route = ["ollama:llama3.2"]
+
+# Who may call. `raymodelgate token <app>` prints a new token and the line to paste here.
+[apps.raycode]
+token_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+budget_usd = 5.0                     # per UTC day; 0 = no budget
+models = ["claude-*", "local"]       # exact names, prefix*, or *
+redact = "redact"                    # redact | block | off

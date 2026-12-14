@@ -1,0 +1,212 @@
+//! Every request that reached an upstream, in SQLite, and what each app spent per UTC day. One
+//! actor fiber owns the connection and a running total per (app, day), so the budget check on
+//! the request path is a channel round trip, not a query.
+import std/time;
+import db/sqlite;
+
+pub struct Entry {
+    at_ms: int,
+    app: string,
+    model: string,
+    upstream: string,
+    status: int,
+    streamed: bool,
+    input: int,
+    cached: int,
+    cache_write: int,
+    output: int,
+    cost_micros: int,
+    latency_ms: int,
+    /// Upstreams tried before this one answered (fallbacks).
+    skipped: int,
+    /// Secret kinds removed from the prompt, comma-separated.
+    redacted: string,
+}
+
+/// One row of a day's report.
+pub struct Line {
+    app: string,
+    model: string,
+    requests: int,
+    input: int,
+    cached: int,
+    cache_write: int,
+    output: int,
+    cost_micros: int,
+}
+
+pub enum Msg {
+    Record(Entry),
+    Spent(string, string, Channel<int>),
+    Report(string, Channel<Result<[Line], string>>),
+    Stop(Channel<int>),
+}
+
+const SCHEMA: string = `CREATE TABLE IF NOT EXISTS requests (
+    at_ms INTEGER NOT NULL,
+    day TEXT NOT NULL,
+    app TEXT NOT NULL,
+    model TEXT NOT NULL,
+    upstream TEXT NOT NULL,
+    status INTEGER NOT NULL,
+    streamed INTEGER NOT NULL,
+    input INTEGER NOT NULL,
+    cached INTEGER NOT NULL,
+    cache_write INTEGER NOT NULL,
+    output INTEGER NOT NULL,
+    cost_micros INTEGER NOT NULL,
+    latency_ms INTEGER NOT NULL,
+    skipped INTEGER NOT NULL,
+    redacted TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS requests_day_app ON requests (day, app);`;
+
+/// The UTC day of an instant, `YYYY-MM-DD`.
+pub fn day_of(ms: int) -> string {
+    time.to_iso8601_millis(ms).substring(0, 10)
+}
+
+fn open(path: string) -> Result<sqlite.Conn, string> {
+    let c = sqlite.connect(path)?;
+    let none: [string] = [];
+    for stmt in SCHEMA.split(";") {
+        if (stmt.trim() != "") {
+            let _n = sqlite.exec(c, stmt, none)?;
+        }
+    }
+    Result.Ok(c)
+}
+
+fn spent_in_db(c: sqlite.Conn, app: string, day: string) -> int {
+    match (sqlite.query(
+        c,
+        "SELECT COALESCE(SUM(cost_micros), 0) FROM requests WHERE day = ? AND app = ?",
+        [day, app]
+    )) {
+        Result.Ok(rows) => parse_int(rows[0][0]).unwrap_or(0),
+        Result.Err(_) => 0,
+    }
+}
+
+fn insert(c: sqlite.Conn, e: Entry) -> Result<int, string> {
+    sqlite.exec(
+        c,
+        "INSERT INTO requests VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            to_string(e.at_ms),
+            day_of(e.at_ms),
+            e.app,
+            e.model,
+            e.upstream,
+            to_string(e.status),
+            if (e.streamed) { "1" } else { "0" },
+            to_string(e.input),
+            to_string(e.cached),
+            to_string(e.cache_write),
+            to_string(e.output),
+            to_string(e.cost_micros),
+            to_string(e.latency_ms),
+            to_string(e.skipped),
+            e.redacted
+        ]
+    )
+}
+
+fn report(c: sqlite.Conn, day: string) -> Result<[Line], string> {
+    let rows = sqlite.query(
+        c,
+        `SELECT app, model, COUNT(*), SUM(input), SUM(cached), SUM(cache_write), SUM(output),
+                SUM(cost_micros)
+           FROM requests WHERE day = ? GROUP BY app, model ORDER BY app, model`,
+        [day]
+    )?;
+    var out: [Line] = [];
+    for r in rows {
+        out.push(
+            Line {
+                app: r[0],
+                model: r[1],
+                requests: parse_int(r[2]).unwrap_or(0),
+                input: parse_int(r[3]).unwrap_or(0),
+                cached: parse_int(r[4]).unwrap_or(0),
+                cache_write: parse_int(r[5]).unwrap_or(0),
+                output: parse_int(r[6]).unwrap_or(0),
+                cost_micros: parse_int(r[7]).unwrap_or(0)
+            }
+        );
+    }
+    Result.Ok(out)
+}
+
+fn serve(c: sqlite.Conn, inbox: Channel<Msg>) {
+    // (app, day) → micros, filled from the database the first time a pair is asked for.
+    let totals: Map<(string, string), int> = Map.new();
+    while (true) {
+        let m = match (recv(inbox)) {
+            Option.Some(m) => m,
+            Option.None => break,
+        };
+        match (m) {
+            Msg.Record(e) => {
+                match (insert(c, e)) {
+                    Result.Ok(_) => { },
+                    Result.Err(err) => eprint("ledger: could not record a request: " + err),
+                }
+                let key = (e.app, day_of(e.at_ms));
+                if (totals.contains_key(key)) {
+                    totals.insert(key, totals.get_or(key, 0) + e.cost_micros);
+                }
+            },
+            Msg.Spent(app, day, reply) => {
+                let key = (app, day);
+                if (!totals.contains_key(key)) {
+                    totals.insert(key, spent_in_db(c, app, day));
+                }
+                send(reply, totals.get_or(key, 0));
+            },
+            Msg.Report(day, reply) => send(reply, report(c, day)),
+            Msg.Stop(reply) => {
+                sqlite.disconnect(c);
+                send(reply, 0);
+                break;
+            },
+        }
+    }
+}
+
+/// Opens the database (creating its table) and starts the actor.
+pub fn start(path: string) -> Result<Channel<Msg>, string> {
+    let c = open(path)?;
+    let inbox: Channel<Msg> = Channel.bounded(1024);
+    spawn(fn() {
+        serve(c, inbox);
+    });
+    Result.Ok(inbox)
+}
+
+pub fn record(l: Channel<Msg>, e: Entry) {
+    send(l, Msg.Record(e));
+}
+
+/// What `app` has spent today (UTC), in millionths of a dollar.
+pub fn spent_today(l: Channel<Msg>, app: string) -> int {
+    let reply: Channel<int> = Channel.bounded(1);
+    send(l, Msg.Spent(app, day_of(time.now()), reply));
+    recv(reply).unwrap_or(0)
+}
+
+pub fn day_report(l: Channel<Msg>, day: string) -> Result<[Line], string> {
+    let reply: Channel<Result<[Line], string>> = Channel.bounded(1);
+    send(l, Msg.Report(day, reply));
+    match (recv(reply)) {
+        Option.Some(r) => r,
+        Option.None => Result.Err("the ledger is closed"),
+    }
+}
+
+/// Waits until everything sent before is written, then closes the database.
+pub fn stop(l: Channel<Msg>) {
+    let reply: Channel<int> = Channel.bounded(1);
+    send(l, Msg.Stop(reply));
+    let _ = recv(reply);
+}

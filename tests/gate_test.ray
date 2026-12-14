@@ -1,0 +1,249 @@
+// End to end: the `llm` package's own client → the gateway → a fake provider, all on ephemeral
+// ports of 127.0.0.1. The fake provider gets the credential named by `key_env`; HOME is set in
+// every environment the tests run in, so it stands in for an API key.
+import std/crypto;
+import std/hex;
+import std/fs;
+import std/net;
+import std/time;
+import net/http;
+import llm/llm;
+import settings;
+import ledger;
+import gate;
+import fakeupstream;
+
+const RAYCODE: string = "rmg_test_raycode";
+
+const STRICT: string = "rmg_test_strict";
+
+const TIGHT: string = "rmg_test_tight";
+
+const ADMIN: string = "rmg_test_admin";
+
+fn sha(t: string) -> string {
+    hex.hex_encode(crypto.sha256(t.to_bytes()))
+}
+
+fn headers(pairs: [(string, string)]) -> Map<string, string> {
+    let m: Map<string, string> = Map.new();
+    for (k, v) in pairs {
+        m.insert(k, v);
+    }
+    m
+}
+
+struct World {
+    url: string,
+    ledger: Channel<ledger.Msg>,
+}
+
+fn world() -> World {
+    let fake = fakeupstream.start().unwrap();
+    let dir = fs.make_temp_dir("raymodelgate-test").unwrap();
+    let text = `[server]
+db = "${dir}/ledger.db"
+admin_token_sha256 = "${sha(ADMIN)}"
+
+[upstreams.fake]
+dialect = "anthropic"
+base_url = "http://127.0.0.1:${fake}"
+key_env = "HOME"
+
+[upstreams.fakeoa]
+dialect = "openai"
+base_url = "http://127.0.0.1:${fake}/v1"
+key_env = "HOME"
+
+[upstreams.nokey]
+dialect = "anthropic"
+base_url = "http://127.0.0.1:${fake}"
+key_env = "RAYMODELGATE_TEST_UNSET_KEY"
+
+[models.claude-test]
+route = ["fake:claude-real"]
+price_in = 5
+price_out = 25
+price_cached = 0.5
+
+[models.flaky]
+route = ["nokey:x", "fake:fail-429", "fake:claude-backup"]
+
+[models.down]
+route = ["fake:fail-500"]
+
+[models.gpt-test]
+route = ["fakeoa:gpt-real"]
+price_in = 1
+price_out = 4
+price_cached = 0.25
+
+[apps.raycode]
+token_sha256 = "${sha(RAYCODE)}"
+models = ["claude-*", "gpt-*", "flaky", "down"]
+
+[apps.strict]
+token_sha256 = "${sha(STRICT)}"
+models = ["claude-test"]
+redact = "block"
+
+[apps.tight]
+token_sha256 = "${sha(TIGHT)}"
+budget_usd = 0.0001
+`;
+    let cfg = settings.parse(text).unwrap();
+    let listener = net.tcp_listen("127.0.0.1", 0).unwrap();
+    let port = net.local_port(listener);
+    let l = gate.start(cfg, listener, true).unwrap();
+    World { url: "http://127.0.0.1:${port}", ledger: l }
+}
+
+fn claude(w: World, model: string, token: string) -> llm.Config {
+    var c = llm.for_anthropic(model, token);
+    c.base_url = w.url;
+    c.max_attempts = 1;
+    c
+}
+
+fn gpt(w: World, model: string, token: string) -> llm.Config {
+    var c = llm.for_endpoint(w.url + "/v1", model, token);
+    c.max_attempts = 1;
+    c
+}
+
+fn today(w: World) -> [ledger.Line] {
+    ledger.day_report(w.ledger, ledger.day_of(time.now())).unwrap()
+}
+
+@test
+fn anthropic_request_reaches_the_upstream_with_its_key() {
+    let w = world();
+    let r = llm.send(claude(w, "claude-test", RAYCODE), [], [llm.user("hello")]).unwrap();
+    let home = env("HOME").unwrap_or("");
+    assert_eq(r.message.text, "echo claude-real key=${home} hello");
+    assert_eq(r.usage.output_tokens, 20);
+    let lines = today(w);
+    assert_eq(lines.len(), 1);
+    assert_eq(lines[0].app, "raycode");
+    assert_eq(lines[0].cache_write, 10);
+    // 100 × 5 + 50 × 0.5 + 10 × 6.25 + 20 × 25
+    assert_eq(lines[0].cost_micros, 1088);
+}
+
+@test
+fn anthropic_stream_passes_through_and_is_metered() {
+    let w = world();
+    var pieces: [string] = [];
+    let r = llm.send_stream(claude(w, "claude-test", RAYCODE), [], [llm.user("stream me")], fn(p: string) {
+        pieces.push(p);
+    })
+        .unwrap();
+    assert_eq(pieces.len(), 2);
+    assert(r.message.text.ends_with("stream me"));
+    let lines = today(w);
+    assert_eq(lines.len(), 1);
+    assert_eq(lines[0].output, 20);
+    assert_eq(lines[0].cache_write, 10);
+    assert_eq(lines[0].cost_micros, 1088);
+}
+
+@test
+fn openai_stream_gets_usage_even_if_the_client_did_not_ask() {
+    let w = world();
+    // The gateway adds `stream_options.include_usage`; the client sees the usage chunk too.
+    let r = llm.send_stream(gpt(w, "gpt-test", RAYCODE), [], [llm.user("hi")], fn(p: string) { })
+        .unwrap();
+    assert(r.message.text.starts_with("echo gpt-real key="));
+    let lines = today(w);
+    assert_eq(lines.len(), 1);
+    assert_eq(lines[0].input, 100);
+    assert_eq(lines[0].cached, 50);
+    // 100 × 1 + 50 × 0.25 + 20 × 4
+    assert_eq(lines[0].cost_micros, 193);
+}
+
+@test
+fn openai_whole_reply() {
+    let w = world();
+    let r = llm.send(gpt(w, "gpt-test", RAYCODE), [], [llm.user("hi")]).unwrap();
+    assert(r.message.text.ends_with(" hi"));
+    assert_eq(today(w)[0].cost_micros, 193);
+}
+
+@test
+fn falls_back_past_a_missing_key_and_a_429() {
+    let w = world();
+    let r = llm.send(claude(w, "flaky", RAYCODE), [], [llm.user("x")]).unwrap();
+    assert(r.message.text.starts_with("echo claude-backup "));
+    let raw = http.request_bytes("POST", w.url + "/v1/messages", `{"model":"flaky","max_tokens":10,"messages":[{"role":"user","content":"x"}]}`.to_bytes(), headers([("x-api-key", RAYCODE), ("content-type", "application/json")]), 5000)
+        .unwrap();
+    assert_eq(raw.status, 200);
+    assert_eq(raw.headers.get_or("x-modelgate-upstream", ""), "fake");
+}
+
+@test
+fn when_every_upstream_fails_the_client_gets_the_last_answer() {
+    let w = world();
+    let e = llm.send(claude(w, "down", RAYCODE), [], [llm.user("x")]).err().unwrap();
+    assert(e.contains("500"));
+    assert(e.contains("fake 500"));
+}
+
+@test
+fn refusals_speak_the_clients_dialect() {
+    let w = world();
+    let bad = llm.send(claude(w, "claude-test", "nope"), [], [llm.user("x")]).err().unwrap();
+    assert(bad.contains("401"));
+    assert(bad.contains("unknown or missing gateway token"));
+    let forbidden = llm.send(claude(w, "flaky", STRICT), [], [llm.user("x")]).err().unwrap();
+    assert(forbidden.contains("403"));
+    let unknown = llm.send(claude(w, "claude-nope", RAYCODE), [], [llm.user("x")]).err().unwrap();
+    assert(unknown.contains("404"));
+    let dialect = llm.send(gpt(w, "claude-test", RAYCODE), [], [llm.user("x")]).err().unwrap();
+    assert(dialect.contains("use /v1/messages"));
+    assert_eq(today(w).len(), 0);
+}
+
+@test
+fn secrets_are_redacted_or_blocked() {
+    let w = world();
+    let prompt = "deploy with sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345 please";
+    let r = llm.send(claude(w, "claude-test", RAYCODE), [], [llm.user(prompt)]).unwrap();
+    assert(r.message.text.ends_with("deploy with [REDACTED:anthropic-key] please"));
+    let blocked = llm.send(claude(w, "claude-test", STRICT), [], [llm.user(prompt)]).err().unwrap();
+    assert(blocked.contains("400"));
+    assert(blocked.contains("anthropic-key"));
+}
+
+@test
+fn a_spent_budget_answers_429() {
+    let w = world();
+    // The first request is let through (nothing spent yet) and costs more than the budget.
+    let _first = llm.send(claude(w, "claude-test", TIGHT), [], [llm.user("x")]).unwrap();
+    let e = llm.send(claude(w, "claude-test", TIGHT), [], [llm.user("x")]).err().unwrap();
+    assert(e.contains("429"));
+    assert(e.contains("daily budget"));
+}
+
+@test
+fn lists_the_models_an_app_may_use() {
+    let w = world();
+    let strict = llm.models(gpt(w, "", STRICT)).unwrap();
+    assert_eq(strict, ["claude-test"]);
+    let all = llm.models(gpt(w, "", RAYCODE)).unwrap();
+    assert_eq(all, ["claude-test", "down", "flaky", "gpt-test"]);
+}
+
+@test
+fn usage_report_needs_the_admin_token() {
+    let w = world();
+    let _r = llm.send(claude(w, "claude-test", RAYCODE), [], [llm.user("x")]).unwrap();
+    let denied = http.request_bytes("GET", w.url + "/admin/usage", b"", headers([("authorization", "Bearer ${RAYCODE}")]), 5000)
+        .unwrap();
+    assert_eq(denied.status, 401);
+    let ok = http.request_bytes("GET", w.url + "/admin/usage", b"", headers([("authorization", "Bearer ${ADMIN}")]), 5000)
+        .unwrap();
+    assert_eq(ok.status, 200);
+    let body = from_utf8(ok.body).unwrap();
+    assert(body.contains(`"app":"raycode","model":"claude-test","requests":1`));
+}

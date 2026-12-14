@@ -1,0 +1,136 @@
+//! What a reply cost. The tokens come from the `llm` package's own parsers (the same ones its
+//! client uses), fed with the bodies and the stream events that pass through the gateway; the
+//! gateway only adds what `llm` does not report.
+import std/json;
+import std/math;
+import llm/anthropic;
+import llm/openai;
+import llm/config;
+from std/json import Json;
+from llm/message import Usage;
+
+/// The tokens of one reply, split the way they are billed.
+pub struct Tokens {
+    /// Input tokens billed at the full price.
+    input: int,
+    /// Input tokens read from the provider's prompt cache.
+    cached: int,
+    /// Input tokens written to the prompt cache (Anthropic bills them above the input price).
+    cache_write: int,
+    output: int,
+    /// False when the provider reported no usage at all.
+    measured: bool,
+}
+
+pub fn no_tokens() -> Tokens {
+    Tokens { input: 0, cached: 0, cache_write: 0, output: 0, measured: false }
+}
+
+// `llm.Usage.input_tokens` means different things per dialect: Anthropic's `input_tokens` leaves
+// the cache reads out, OpenAI's `prompt_tokens` includes them. And Anthropic's cache writes
+// (`cache_creation_input_tokens`) are not in `Usage` at all, although `llm` marks the prompt for
+// the cache by default. Finding #595.
+fn tokens_of(dialect: string, u: Usage, cache_write: int) -> Tokens {
+    let input = if (dialect == config.OPENAI) {
+        math.max(u.input_tokens - u.cached_tokens, 0)
+    } else {
+        u.input_tokens
+    };
+    Tokens {
+        input: input,
+        cached: u.cached_tokens,
+        cache_write: cache_write,
+        output: u.output_tokens,
+        measured: u.measured || cache_write > 0
+    }
+}
+
+fn int_member(j: Json, key: string) -> int {
+    match (json.member(j, key)) {
+        Option.Some(v) => json.as_int(v).unwrap_or(0),
+        Option.None => 0,
+    }
+}
+
+// Anthropic's cache writes: `usage.cache_creation_input_tokens` of a whole reply, or of the
+// `message_start` (under `message`) and `message_delta` events of a stream.
+fn cache_write_of(j: Json) -> int {
+    let usage = match (json.member(j, "usage")) {
+        Option.Some(u) => Option.Some(u),
+        Option.None => match (json.member(j, "message")) {
+            Option.Some(m) => json.member(m, "usage"),
+            Option.None => Option.None,
+        },
+    };
+    match (usage) {
+        Option.Some(u) => int_member(u, "cache_creation_input_tokens"),
+        Option.None => 0,
+    }
+}
+
+/// The tokens of a whole (non-streamed) reply body.
+pub fn of_body(dialect: string, body: string) -> Tokens {
+    if (dialect == config.ANTHROPIC) {
+        let write = match (json.parse(body)) {
+            Result.Ok(j) => cache_write_of(j),
+            Result.Err(_) => 0,
+        };
+        match (anthropic.parse_reply(body)) {
+            Result.Ok(r) => tokens_of(dialect, r.usage, write),
+            Result.Err(_) => no_tokens(),
+        }
+    } else {
+        match (openai.parse_reply(body)) {
+            Result.Ok(r) => tokens_of(dialect, r.usage, 0),
+            Result.Err(_) => no_tokens(),
+        }
+    }
+}
+
+/// Follows a streamed reply event by event (the `data:` payloads, in order).
+pub struct Meter {
+    dialect: string,
+    a: anthropic.Assembly,
+    o: openai.Assembly,
+    cache_write: int,
+}
+
+pub fn meter(dialect: string) -> Meter {
+    Meter { dialect: dialect, a: anthropic.assembly(), o: openai.assembly(), cache_write: 0 }
+}
+
+pub fn absorb(m: Meter, data: string) {
+    if (m.dialect == config.ANTHROPIC) {
+        let _shown = anthropic.absorb(m.a, data);
+        match (json.parse(data)) {
+            Result.Ok(j) => m.cache_write = math.max(m.cache_write, cache_write_of(j)),
+            Result.Err(_) => { },
+        }
+    } else {
+        let _shown = openai.absorb(m.o, data);
+    }
+}
+
+pub fn tokens(m: Meter) -> Tokens {
+    if (m.dialect == config.ANTHROPIC) {
+        tokens_of(m.dialect, anthropic.assembled(m.a).usage, m.cache_write)
+    } else {
+        tokens_of(m.dialect, openai.assembled(m.o).usage, 0)
+    }
+}
+
+/// The cost in millionths of a dollar. Prices are dollars per million tokens, so a token at
+/// price p costs p millionths.
+pub fn cost_micros(
+    t: Tokens,
+    price_in: float,
+    price_out: float,
+    price_cached: float,
+    price_cache_write: float
+) -> int {
+    let micros = (t.input as float) * price_in
+        + (t.cached as float) * price_cached
+        + (t.cache_write as float) * price_cache_write
+        + (t.output as float) * price_out;
+    math.round(micros) as int
+}

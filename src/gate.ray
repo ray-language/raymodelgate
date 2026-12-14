@@ -1,0 +1,518 @@
+//! The request path: who is calling, whether they may, where the model lives, and the bytes back
+//! to the client as they arrive. Each client dialect is passed through unchanged: a request to
+//! `/v1/messages` goes to Anthropic-dialect upstreams, one to `/v1/chat/completions` to
+//! OpenAI-dialect ones; the gateway only swaps the model name and the credentials.
+import std/json;
+import std/crypto;
+import std/hex;
+import std/time;
+import net/webserver;
+import net/http;
+import net/sse;
+import net/udp;
+import llm/config;
+import llm/anthropic;
+import llm/openai;
+import settings;
+import redact;
+import usage;
+import ledger;
+from std/json import Doc, Member;
+from net/webserver import Request, Response;
+from settings import App, Model, Hop;
+
+pub struct Gate {
+    cfg: settings.Config,
+    ledger: Channel<ledger.Msg>,
+}
+
+/// How long a streamed reply may stay silent before the gateway gives up on it.
+const STREAM_IDLE_MS: int = 300000;
+
+/// The whole of a non-streamed reply.
+const REQUEST_TIMEOUT_MS: int = 600000;
+
+// ------------------------------------------------------------------ helpers
+
+fn header(req: Request, name: string) -> string {
+    match (req.headers.get(name)) {
+        Option.Some(v) => return v,
+        Option.None => { },
+    }
+    for (k, v) in req.headers {
+        if (k.to_lower() == name) {
+            return v;
+        }
+    }
+    ""
+}
+
+fn sha256_hex(s: string) -> string {
+    hex.hex_encode(crypto.sha256(s.to_bytes()))
+}
+
+/// The bearer token of a request: `x-api-key` (Anthropic clients) or `Authorization: Bearer`.
+pub fn token_of(req: Request) -> string {
+    let key = header(req, "x-api-key");
+    if (key != "") {
+        return key;
+    }
+    header(req, "authorization").strip_prefix("Bearer ").unwrap_or("").trim()
+}
+
+fn json_reply(status: int, body: string) -> Response {
+    var r = webserver.text(status, body);
+    r.headers.insert("Content-Type", "application/json");
+    r
+}
+
+/// An error in the shape the client's SDK expects for its dialect.
+pub fn error(dialect: string, status: int, message: string) -> Response {
+    let kind = match (status) {
+        400 => "invalid_request_error",
+        401 => "authentication_error",
+        403 => "permission_error",
+        404 => "not_found_error",
+        429 => "rate_limit_error",
+        _ => "api_error",
+    };
+    let body = if (dialect == config.ANTHROPIC) {
+        json.obj()
+            .field("type", "error")
+            .field("error", json.obj().field("type", kind).field("message", message))
+            .render()
+    } else {
+        json.obj().field("error", json.obj().field("message", message).field("type", kind)).render()
+    };
+    json_reply(status, body)
+}
+
+// The request body with `model` set to the upstream's name for it and, for a streamed OpenAI
+// request, `stream_options.include_usage` on (without it the stream carries no usage to bill).
+fn rewrite(members: [Member], model: string, dialect: string, streamed: bool) -> string {
+    var out: [Member] = [];
+    var has_options = false;
+    for m in members {
+        if (m.key == "model") {
+            out.push(Member { key: "model", value: Doc.Str(model) });
+        } else if (m.key == "stream_options" && dialect == config.OPENAI && streamed) {
+            has_options = true;
+            var inner: [Member] = [];
+            match (m.value) {
+                Doc.Obj(ms) => {
+                    for x in ms {
+                        if (x.key != "include_usage") {
+                            inner.push(x);
+                        }
+                    }
+                },
+                _ => { },
+            }
+            inner.push(Member { key: "include_usage", value: Doc.Bool(true) });
+            out.push(Member { key: "stream_options", value: Doc.Obj(inner) });
+        } else {
+            out.push(m);
+        }
+    }
+    if (dialect == config.OPENAI && streamed && !has_options) {
+        out.push(
+            Member {
+                key: "stream_options",
+                value: Doc.Obj([Member { key: "include_usage", value: Doc.Bool(true) }])
+            }
+        );
+    }
+    json.render_doc(Doc.Obj(out))
+}
+
+fn upstream_headers(c: config.Config, req: Request) -> Map<string, string> {
+    if (c.dialect == config.ANTHROPIC) {
+        var h = anthropic.headers(c);
+        // The client knows which API version and betas it was written for.
+        for name in ["anthropic-version", "anthropic-beta"] {
+            let v = header(req, name);
+            if (v != "") {
+                h.insert(name, v);
+            }
+        }
+        h
+    } else {
+        openai.headers(c)
+    }
+}
+
+// A status that another upstream may not give: overloaded, rate limited, down.
+fn retryable(status: int) -> bool {
+    status == 408 || status == 429 || status >= 500
+}
+
+fn metric(statsd: string, lines: string) {
+    if (statsd == "") {
+        return;
+    }
+    let colon = match (statsd.last_index_of(":")) {
+        Option.Some(i) => i,
+        Option.None => return,
+    };
+    let port = parse_int(statsd.substring(colon + 1, statsd.len())).unwrap_or(0);
+    match (udp.bind("127.0.0.1", 0)) {
+        Result.Ok(h) => {
+            let _ = udp.send_to(h, statsd.substring(0, colon), port, lines.to_bytes());
+            close(h);
+        },
+        Result.Err(_) => { },
+    }
+}
+
+fn account(g: Gate, m: Model, e: ledger.Entry) {
+    ledger.record(g.ledger, e);
+    let tags = "#app:${e.app},model:${m.name},upstream:${e.upstream},status:${e.status}";
+    metric(
+        g.cfg.server.statsd,
+        "modelgate.requests:1|c|${tags}\nmodelgate.cost_micros:${e.cost_micros}|c|#app:${e.app},model:${m.name}\nmodelgate.latency:${e.latency_ms}|ms|${tags}\nmodelgate.tokens_out:${e.output}|c|#app:${e.app},model:${m.name}"
+    );
+}
+
+fn entry(
+    app: App,
+    m: Model,
+    hop: Hop,
+    status: int,
+    streamed: bool,
+    t: usage.Tokens,
+    started: int,
+    skipped: int,
+    redacted: [string]
+) -> ledger.Entry {
+    ledger.Entry {
+        at_ms: time.now(),
+        app: app.id,
+        model: m.name,
+        upstream: hop.upstream,
+        status: status,
+        streamed: streamed,
+        input: t.input,
+        cached: t.cached,
+        cache_write: t.cache_write,
+        output: t.output,
+        cost_micros: usage.cost_micros(t, m.price_in, m.price_out, m.price_cached, m.price_cache_write),
+        latency_ms: time.monotonic_millis() - started,
+        skipped: skipped,
+        redacted: redacted.join(",")
+    }
+}
+
+// ------------------------------------------------------------------ the proxy
+
+// Pumps a streamed reply to the client and meters it on the way. Runs in its own fiber; the
+// handler has already returned the response whose body is `out`.
+fn pump(
+    g: Gate,
+    s: http.Stream,
+    out: Channel<bytes>,
+    app: App,
+    m: Model,
+    hop: Hop,
+    started: int,
+    skipped: int,
+    redacted: [string]
+) {
+    let meter = usage.meter(m.dialect);
+    var acc = b"";
+    while (true) {
+        match (http.stream_read(s)) {
+            Result.Ok(Option.Some(chunk)) => {
+                send(out, chunk);
+                acc = bytes_concat([acc, chunk]);
+                while (true) {
+                    match (sse.decode(acc)) {
+                        Option.Some((ev, used)) => {
+                            usage.absorb(meter, ev.data);
+                            acc = acc.sub_bytes(used, acc.len());
+                        },
+                        Option.None => break,
+                    }
+                }
+            },
+            Result.Ok(Option.None) => break,
+            Result.Err(e) => {
+                eprint("raymodelgate: stream from ${hop.upstream} cut: ${e}");
+                break;
+            },
+        }
+    }
+    http.stream_close(s);
+    // Recorded before the client sees the end, so whoever reads the ledger after a finished
+    // stream finds it there.
+    account(
+        g,
+        m,
+        entry(app, m, hop, s.status, true, usage.tokens(meter), started, skipped, redacted)
+    );
+    close(out);
+}
+
+fn forward(
+    g: Gate,
+    req: Request,
+    app: App,
+    m: Model,
+    members: [Member],
+    streamed: bool,
+    redacted: [string]
+) -> Response {
+    let started = time.monotonic_millis();
+    var last_error = "no upstream could be reached";
+    var last: Option<Response> = Option.None;
+    var skipped = 0;
+    for hop in m.route {
+        let up = g.cfg.upstreams.get(hop.upstream).unwrap();
+        let key = if (up.key_env == "") { "" } else { env(up.key_env).unwrap_or("") };
+        if (up.key_env != "" && key == "") {
+            last_error = "upstream '${up.id}' has no key (${up.key_env} is not set)";
+            skipped = skipped + 1;
+            continue;
+        }
+        let c = config.new_config(up.dialect, up.base_url, hop.model, key);
+        let url = config.chat_url(c);
+        let body = rewrite(members, hop.model, m.dialect, streamed).to_bytes();
+        let headers = upstream_headers(c, req);
+        if (streamed) {
+            let s = match (http.stream_with("POST", url, body, headers, STREAM_IDLE_MS)) {
+                Result.Ok(s) => s,
+                Result.Err(e) => {
+                    last_error = "${up.id}: ${e}";
+                    skipped = skipped + 1;
+                    continue;
+                },
+            };
+            if (retryable(s.status)) {
+                last_error = "${up.id}: HTTP ${s.status}";
+                http.stream_close(s);
+                skipped = skipped + 1;
+                continue;
+            }
+            let ch: Channel<bytes> = Channel.bounded(16);
+            // A `var` captured by `spawn` does not build natively (finding #593).
+            let tried = skipped;
+            spawn(fn() {
+                pump(g, s, ch, app, m, hop, started, tried, redacted);
+            });
+            var r = webserver.stream_response(s.status, ch);
+            r.headers.insert("Content-Type", s.headers.get_or("content-type", "text/event-stream"));
+            r.headers.insert("Cache-Control", "no-cache");
+            r.headers.insert("x-modelgate-upstream", up.id);
+            return r;
+        }
+        let res = match (http.request_bytes("POST", url, body, headers, REQUEST_TIMEOUT_MS)) {
+            Result.Ok(r) => r,
+            Result.Err(e) => {
+                last_error = "${up.id}: ${e}";
+                skipped = skipped + 1;
+                continue;
+            },
+        };
+        var r = webserver.bytes_response(res.status, res.body);
+        r.headers.insert("Content-Type", res.headers.get_or("content-type", "application/json"));
+        r.headers.insert("x-modelgate-upstream", up.id);
+        if (retryable(res.status)) {
+            last_error = "${up.id}: HTTP ${res.status}";
+            last = Option.Some(r);
+            skipped = skipped + 1;
+            continue;
+        }
+        let t = if (res.status == 200) {
+            usage.of_body(m.dialect, from_utf8(res.body).unwrap_or(""))
+        } else {
+            usage.no_tokens()
+        };
+        account(g, m, entry(app, m, hop, res.status, false, t, started, skipped, redacted));
+        return r;
+    }
+    // Every hop failed: the last upstream's own answer if there was one (a 429 keeps its meaning
+    // for the client's retry logic), else a 502.
+    match (last) {
+        Option.Some(r) => r,
+        Option.None => error(m.dialect, 502, last_error),
+    }
+}
+
+fn proxy(g: Gate, req: Request, dialect: string) -> Response {
+    let app = match (settings.app_by_token(g.cfg, sha256_hex(token_of(req)))) {
+        Option.Some(a) => a,
+        Option.None => return error(dialect, 401, "unknown or missing gateway token"),
+    };
+    let text = match (from_utf8(req.body)) {
+        Result.Ok(t) => t,
+        Result.Err(_) => return error(dialect, 400, "the body is not UTF-8"),
+    };
+    let members = match (json.parse_doc(text)) {
+        Result.Ok(Doc.Obj(ms)) => ms,
+        _ => return error(dialect, 400, "the body is not a JSON object"),
+    };
+    var name = "";
+    var streamed = false;
+    for mem in members {
+        match ((mem.key, mem.value)) {
+            ("model", Doc.Str(s)) => name = s,
+            ("stream", Doc.Bool(b)) => streamed = b,
+            _ => { },
+        }
+    }
+    let m = match (g.cfg.models.get(name)) {
+        Option.Some(m) => m,
+        Option.None => return error(dialect, 404, "unknown model '${name}'"),
+    };
+    if (!settings.allowed(app, name)) {
+        return error(dialect, 403, "app '${app.id}' may not use '${name}'");
+    }
+    if (m.dialect != dialect) {
+        let path = if (m.dialect == config.ANTHROPIC) {
+            "/v1/messages"
+        } else {
+            "/v1/chat/completions"
+        };
+        return error(dialect, 400, "model '${name}' speaks the ${m.dialect} dialect: use ${path}");
+    }
+    if (app.budget_usd > 0.0) {
+        let spent = ledger.spent_today(g.ledger, app.id);
+        if ((spent as float) >= app.budget_usd * 1000000.0) {
+            return error(
+                dialect,
+                429,
+                "app '${app.id}' spent its daily budget of ${app.budget_usd} USD"
+            );
+        }
+    }
+    var found: [string] = [];
+    var body_members = members;
+    if (app.redact != "off") {
+        let s = redact.scan(text);
+        if (s.kinds.len() > 0) {
+            if (app.redact == "block") {
+                return error(
+                    dialect,
+                    400,
+                    "the request carries secrets (${s.kinds.join(", ")}); remove them"
+                );
+            }
+            found = s.kinds;
+            body_members = match (json.parse_doc(s.text)) {
+                Result.Ok(Doc.Obj(ms)) => ms,
+                _ => return error(dialect, 500, "redaction broke the request body"),
+            };
+        }
+    }
+    forward(g, req, app, m, body_members, streamed, found)
+}
+
+fn models(g: Gate, req: Request) -> Response {
+    let app = match (settings.app_by_token(g.cfg, sha256_hex(token_of(req)))) {
+        Option.Some(a) => a,
+        Option.None => return error(config.OPENAI, 401, "unknown or missing gateway token"),
+    };
+    var names: [string] = [];
+    for (name, _) in g.cfg.models {
+        if (settings.allowed(app, name)) {
+            names.push(name);
+        }
+    }
+    names = sort(names);
+    var data: [Doc] = [];
+    for n in names {
+        data.push(
+            Doc.Obj(
+                [
+                    Member { key: "id", value: Doc.Str(n) },
+                    Member { key: "object", value: Doc.Str("model") },
+                    Member { key: "type", value: Doc.Str("model") }
+                ]
+            )
+        );
+    }
+    json_reply(
+        200,
+        json.render_doc(
+            Doc.Obj(
+                [
+                    Member { key: "object", value: Doc.Str("list") },
+                    Member { key: "data", value: Doc.List(data) }
+                ]
+            )
+        )
+    )
+}
+
+fn usage_report(g: Gate, req: Request) -> Response {
+    let admin = g.cfg.server.admin_token_sha256;
+    if (admin == "" || sha256_hex(token_of(req)) != admin) {
+        return error(config.OPENAI, 401, "admin token required");
+    }
+    let day = webserver.query_params(req).get_or("day", ledger.day_of(time.now()));
+    match (ledger.day_report(g.ledger, day)) {
+        Result.Ok(lines) => {
+            var rows: [Doc] = [];
+            for l in lines {
+                rows.push(
+                    Doc.Obj(
+                        [
+                            Member { key: "app", value: Doc.Str(l.app) },
+                            Member { key: "model", value: Doc.Str(l.model) },
+                            Member { key: "requests", value: Doc.Num(to_string(l.requests)) },
+                            Member { key: "input", value: Doc.Num(to_string(l.input)) },
+                            Member { key: "cached", value: Doc.Num(to_string(l.cached)) },
+                            Member { key: "cache_write", value: Doc.Num(to_string(l.cache_write)) },
+                            Member { key: "output", value: Doc.Num(to_string(l.output)) },
+                            Member { key: "cost_micros", value: Doc.Num(to_string(l.cost_micros)) }
+                        ]
+                    )
+                );
+            }
+            json_reply(
+                200,
+                json.render_doc(
+                    Doc.Obj(
+                        [
+                            Member { key: "day", value: Doc.Str(day) },
+                            Member { key: "usage", value: Doc.List(rows) }
+                        ]
+                    )
+                )
+            )
+        },
+        Result.Err(e) => error(config.OPENAI, 500, e),
+    }
+}
+
+/// Routes one request.
+pub fn handle(g: Gate, req: Request) -> Response {
+    match ((req.method, req.path)) {
+        ("GET", "/healthz") => webserver.text(200, "ok\n"),
+        ("GET", "/v1/models") => models(g, req),
+        ("POST", "/v1/messages") => proxy(g, req, config.ANTHROPIC),
+        ("POST", "/v1/chat/completions") => proxy(g, req, config.OPENAI),
+        ("GET", "/admin/usage") => usage_report(g, req),
+        (_, "/v1/messages") => error(config.ANTHROPIC, 405, "use POST"),
+        (_, "/v1/chat/completions") => error(config.OPENAI, 405, "use POST"),
+        _ => error(config.OPENAI, 404, "no route for ${req.method} ${req.path}"),
+    }
+}
+
+/// Opens the ledger and serves on `listener` (already bound) until the process ends. With
+/// `background`, the server runs in its own fiber and this returns at once (tests).
+pub fn start(
+    cfg: settings.Config,
+    listener: int,
+    background: bool
+) -> Result<Channel<ledger.Msg>, string> {
+    let l = ledger.start(cfg.server.db)?;
+    let g = Gate { cfg: cfg, ledger: l };
+    if (background) {
+        spawn(fn() {
+            let _ = webserver.serve_on(listener, fn(req: Request) -> Response { handle(g, req) });
+        });
+    } else {
+        let _ = webserver.serve_on(listener, fn(req: Request) -> Response { handle(g, req) })?;
+    }
+    Result.Ok(l)
+}

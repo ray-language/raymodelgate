@@ -1,0 +1,325 @@
+//! The gateway's configuration: who may call (apps), what they may ask for (models) and where a
+//! model really lives (upstreams), read from a TOML file.
+//!
+//!   [server]                        host, port, db, statsd ("host:port", optional), admin_token_sha256
+//!   [upstreams.<id>]                preset (an `llm` preset id) or dialect + base_url; key_env
+//!   [models.<name>]                 route = ["<upstream>:<model>", …] tried in order, prices in USD
+//!                                   per million tokens: price_in, price_out, price_cached,
+//!                                   price_cache_write (Anthropic cache writes; default 1.25 × in)
+//!   [apps.<id>]                     token_sha256, budget_usd (per UTC day, 0 = none),
+//!                                   models = ["claude-*", …], redact = "redact" | "block" | "off"
+//!
+//! `<name>` may contain dots (`gpt-5.1`): the field is always the last segment of the key.
+import std/toml;
+import llm/config;
+from std/toml import TomlEntry, TomlValue;
+
+pub struct Server {
+    host: string,
+    port: int,
+    db: string,
+    statsd: string,
+    admin_token_sha256: string,
+}
+
+pub struct Upstream {
+    id: string,
+    dialect: string,
+    base_url: string,
+    key_env: string,
+}
+
+/// One hop of a model's route: the upstream and the model name it knows.
+pub struct Hop {
+    upstream: string,
+    model: string,
+}
+
+pub struct Model {
+    name: string,
+    dialect: string,
+    route: [Hop],
+    price_in: float,
+    price_out: float,
+    price_cached: float,
+    price_cache_write: float,
+}
+
+pub struct App {
+    id: string,
+    token_sha256: string,
+    budget_usd: float,
+    models: [string],
+    redact: string,
+}
+
+pub struct Config {
+    server: Server,
+    upstreams: Map<string, Upstream>,
+    models: Map<string, Model>,
+    apps: [App],
+}
+
+const REDACT_MODES: [string] = ["redact", "block", "off"];
+
+fn str_of(v: TomlValue) -> Option<string> {
+    match (v) {
+        TomlValue.TStr(s) => Option.Some(s),
+        _ => Option.None,
+    }
+}
+
+fn float_of(v: TomlValue) -> Option<float> {
+    match (v) {
+        TomlValue.TFloat(f) => Option.Some(f),
+        TomlValue.TInt(n) => Option.Some(n as float),
+        _ => Option.None,
+    }
+}
+
+fn strings_of(v: TomlValue) -> Option<[string]> {
+    match (v) {
+        TomlValue.TArray(items) => {
+            var out: [string] = [];
+            for it in items {
+                out.push(str_of(it)?);
+            }
+            Option.Some(out)
+        },
+        _ => Option.None,
+    }
+}
+
+// The fields of one `[<section>.<id>]` table: id → (field → value), ids in order of appearance.
+struct Section {
+    ids: [string],
+    fields: Map<string, Map<string, TomlValue>>,
+}
+
+fn section(entries: [TomlEntry], prefix: string) -> Section {
+    var ids: [string] = [];
+    let fields: Map<string, Map<string, TomlValue>> = Map.new();
+    for e in entries {
+        let rest = match (e.key.strip_prefix(prefix + ".")) {
+            Option.Some(r) => r,
+            Option.None => continue,
+        };
+        let dot = match (rest.last_index_of(".")) {
+            Option.Some(i) => i,
+            Option.None => continue,
+        };
+        // A quoted name that could not be bare (`[models."gpt-5.1"]`) keeps its quotes in the
+        // flattened key.
+        var id = rest.substring(0, dot);
+        if (id.len() >= 2 && id.starts_with("\"") && id.ends_with("\"")) {
+            id = id.substring(1, id.len() - 1);
+        }
+        let field = rest.substring(dot + 1, rest.len());
+        if (!fields.contains_key(id)) {
+            ids.push(id);
+            let empty: Map<string, TomlValue> = Map.new();
+            fields.insert(id, empty);
+        }
+        fields.get(id).unwrap().insert(field, e.value);
+    }
+    Section { ids: ids, fields: fields }
+}
+
+fn get_str(f: Map<string, TomlValue>, key: string, fallback: string) -> string {
+    match (f.get(key)) {
+        Option.Some(v) => str_of(v).unwrap_or(fallback),
+        Option.None => fallback,
+    }
+}
+
+fn get_float(f: Map<string, TomlValue>, key: string, fallback: float) -> float {
+    match (f.get(key)) {
+        Option.Some(v) => float_of(v).unwrap_or(fallback),
+        Option.None => fallback,
+    }
+}
+
+fn top_str(entries: [TomlEntry], key: string, fallback: string) -> string {
+    match (toml.toml_get(entries, key)) {
+        Option.Some(v) => str_of(v).unwrap_or(fallback),
+        Option.None => fallback,
+    }
+}
+
+fn top_int(entries: [TomlEntry], key: string, fallback: int) -> int {
+    match (toml.toml_get(entries, key)) {
+        Option.Some(TomlValue.TInt(n)) => n,
+        _ => fallback,
+    }
+}
+
+fn parse_upstream(id: string, f: Map<string, TomlValue>) -> Result<Upstream, string> {
+    var dialect = get_str(f, "dialect", "");
+    var base_url = get_str(f, "base_url", "");
+    var key_env = get_str(f, "key_env", "");
+    let preset = get_str(f, "preset", "");
+    if (preset != "") {
+        let p = match (config.find_preset(preset)) {
+            Option.Some(p) => p,
+            Option.None => return Result.Err("upstream '${id}': unknown preset '${preset}'"),
+        };
+        if (dialect == "") {
+            dialect = p.dialect;
+        }
+        if (base_url == "") {
+            base_url = p.base_url;
+        }
+        if (key_env == "") {
+            key_env = p.key_env;
+        }
+    }
+    if (dialect != config.ANTHROPIC && dialect != config.OPENAI) {
+        return Result.Err("upstream '${id}': dialect must be 'anthropic' or 'openai'");
+    }
+    if (base_url == "") {
+        return Result.Err("upstream '${id}': needs base_url or preset");
+    }
+    Result.Ok(Upstream { id: id, dialect: dialect, base_url: base_url, key_env: key_env })
+}
+
+fn parse_model(
+    name: string,
+    f: Map<string, TomlValue>,
+    upstreams: Map<string, Upstream>
+) -> Result<Model, string> {
+    let hops = match (f.get("route")) {
+        Option.Some(v) => match (strings_of(v)) {
+            Option.Some(xs) => xs,
+            Option.None => return Result.Err("model '${name}': route must be a list of strings"),
+        },
+        Option.None => return Result.Err("model '${name}': needs a route"),
+    };
+    if (hops.len() == 0) {
+        return Result.Err("model '${name}': empty route");
+    }
+    var route: [Hop] = [];
+    var dialect = "";
+    for h in hops {
+        let colon = match (h.index_of(":")) {
+            Option.Some(i) => i,
+            Option.None => return Result.Err("model '${name}': hop '${h}' is not <upstream>:<model>"),
+        };
+        let up = h.substring(0, colon);
+        let real = h.substring(colon + 1, h.len());
+        let u = match (upstreams.get(up)) {
+            Option.Some(u) => u,
+            Option.None => return Result.Err("model '${name}': unknown upstream '${up}'"),
+        };
+        if (dialect == "") {
+            dialect = u.dialect;
+        } else if (dialect != u.dialect) {
+            // A fallback must answer in the dialect the client speaks; translating between them is
+            // not this gateway's job (yet).
+            return Result.Err("model '${name}': its route mixes dialects");
+        }
+        route.push(Hop { upstream: up, model: if (real == "") { name } else { real } });
+    }
+    let price_in = get_float(f, "price_in", 0.0);
+    Result.Ok(
+        Model {
+            name: name,
+            dialect: dialect,
+            route: route,
+            price_in: price_in,
+            price_out: get_float(f, "price_out", 0.0),
+            price_cached: get_float(f, "price_cached", price_in),
+            price_cache_write: get_float(f, "price_cache_write", price_in * 1.25)
+        }
+    )
+}
+
+fn parse_app(id: string, f: Map<string, TomlValue>) -> Result<App, string> {
+    let token = get_str(f, "token_sha256", "").to_lower();
+    if (token.len() != 64) {
+        return Result.Err(
+            "app '${id}': token_sha256 must be 64 hex characters (raymodelgate token)"
+        );
+    }
+    let models = match (f.get("models")) {
+        Option.Some(v) => match (strings_of(v)) {
+            Option.Some(xs) => xs,
+            Option.None => return Result.Err("app '${id}': models must be a list of strings"),
+        },
+        Option.None => ["*"],
+    };
+    let redact = get_str(f, "redact", "redact");
+    if (!REDACT_MODES.contains(redact)) {
+        return Result.Err("app '${id}': redact must be redact, block or off");
+    }
+    Result.Ok(
+        App {
+            id: id,
+            token_sha256: token,
+            budget_usd: get_float(f, "budget_usd", 0.0),
+            models: models,
+            redact: redact
+        }
+    )
+}
+
+/// Reads and checks a configuration. Every reference (a hop's upstream) must exist.
+pub fn parse(text: string) -> Result<Config, string> {
+    let entries = toml.parse_toml(text)?;
+    let server = Server {
+        host: top_str(entries, "server.host", "127.0.0.1"),
+        port: top_int(entries, "server.port", 4100),
+        db: top_str(entries, "server.db", "raymodelgate.db"),
+        statsd: top_str(entries, "server.statsd", ""),
+        admin_token_sha256: top_str(entries, "server.admin_token_sha256", "").to_lower()
+    };
+    let upstreams: Map<string, Upstream> = Map.new();
+    let us = section(entries, "upstreams");
+    for id in us.ids {
+        upstreams.insert(id, parse_upstream(id, us.fields.get(id).unwrap())?);
+    }
+    let models: Map<string, Model> = Map.new();
+    let ms = section(entries, "models");
+    for name in ms.ids {
+        models.insert(name, parse_model(name, ms.fields.get(name).unwrap(), upstreams)?);
+    }
+    var apps: [App] = [];
+    let as_ = section(entries, "apps");
+    for id in as_.ids {
+        let app = parse_app(id, as_.fields.get(id).unwrap())?;
+        for other in apps {
+            if (other.token_sha256 == app.token_sha256) {
+                return Result.Err("apps '${other.id}' and '${id}' share a token");
+            }
+        }
+        apps.push(app);
+    }
+    Result.Ok(Config { server: server, upstreams: upstreams, models: models, apps: apps })
+}
+
+/// The app a token hash belongs to.
+pub fn app_by_token(c: Config, token_sha256: string) -> Option<App> {
+    for a in c.apps {
+        if (a.token_sha256 == token_sha256) {
+            return Option.Some(a);
+        }
+    }
+    Option.None
+}
+
+/// Whether `pattern` (an exact name, `prefix*` or `*`) admits `model`.
+pub fn admits(pattern: string, model: string) -> bool {
+    match (pattern.strip_suffix("*")) {
+        Option.Some(prefix) => model.starts_with(prefix),
+        Option.None => pattern == model,
+    }
+}
+
+/// Whether the app may ask for `model`.
+pub fn allowed(a: App, model: string) -> bool {
+    for p in a.models {
+        if (admits(p, model)) {
+            return true;
+        }
+    }
+    false
+}

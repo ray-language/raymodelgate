@@ -1,0 +1,50 @@
+//! Secrets that must not leave the machine inside a prompt: API keys, cloud credentials, private
+//! keys. The scan runs over the raw JSON text of the request: none of the patterns can match a
+//! quote or a backslash, so a replacement never breaks the JSON around it (a PEM block inside a
+//! JSON string has its line breaks escaped as `\n`, which the block pattern crosses with `.*?`).
+// No `\\b` in the patterns: the stdlib's own regex engine reads it as a literal `b`, without an
+// error (finding #594).
+import std/regex;
+
+struct Rule {
+    kind: string,
+    pattern: string,
+}
+
+fn rules() -> [Rule] {
+    [
+        Rule {
+            kind: "private-key",
+            pattern: "-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----"
+        },
+        Rule { kind: "anthropic-key", pattern: "sk-ant-[A-Za-z0-9_-]{20,}" },
+        Rule { kind: "openai-key", pattern: "sk-(proj-)?[A-Za-z0-9_-]{32,}" },
+        Rule { kind: "aws-access-key", pattern: "(AKIA|ASIA)[0-9A-Z]{16}" },
+        Rule { kind: "github-token", pattern: "(ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{36}" },
+        Rule { kind: "github-token", pattern: "github_pat_[A-Za-z0-9_]{60,}" },
+        Rule { kind: "slack-token", pattern: "xox[abprs]-[A-Za-z0-9-]{10,}" },
+        Rule { kind: "google-api-key", pattern: "AIza[0-9A-Za-z_-]{35}" }
+    ]
+}
+
+pub struct Scan {
+    /// The text with every secret replaced by `[REDACTED:<kind>]`.
+    text: string,
+    /// The kinds found, once each, in rule order.
+    kinds: [string],
+}
+
+/// Finds and replaces the secrets in `text`.
+pub fn scan(text: string) -> Scan {
+    var out = text;
+    var kinds: [string] = [];
+    for r in rules() {
+        if (regex.search(r.pattern, out)) {
+            if (!kinds.contains(r.kind)) {
+                kinds.push(r.kind);
+            }
+            out = regex.replace_all(r.pattern, out, "[REDACTED:${r.kind}]");
+        }
+    }
+    Scan { text: out, kinds: kinds }
+}

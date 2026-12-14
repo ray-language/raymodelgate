@@ -1,0 +1,163 @@
+//! raymodelgate — one door for every app that talks to a language model.
+//!
+//!   raymodelgate serve [config.toml]        serve (default ./raymodelgate.toml)
+//!   raymodelgate token <app>                a new token for an app, and the hash for the config
+//!   raymodelgate usage [--day YYYY-MM-DD] [config.toml]   what each app spent that day
+//!   raymodelgate fake [port]                a fake provider of both dialects (no model behind)
+import std/fs;
+import std/crypto;
+import std/hex;
+import std/math;
+import std/net;
+import std/time;
+import net/webserver;
+import settings;
+import ledger;
+import gate;
+import fakeupstream;
+
+const USAGE: string = `usage:
+  raymodelgate serve [config.toml]
+  raymodelgate token <app>
+  raymodelgate usage [--day YYYY-MM-DD] [config.toml]
+  raymodelgate fake [port]`;
+
+fn load(path: string) -> Result<settings.Config, string> {
+    let text = fs.read_file(path).map_err(fn(e: string) -> string { "${path}: ${e}" })?;
+    settings.parse(text).map_err(fn(e: string) -> string { "${path}: ${e}" })
+}
+
+fn serve(path: string) -> int {
+    let cfg = match (load(path)) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            eprint(e);
+            return 2;
+        },
+    };
+    let listener = match (net.tcp_listen(cfg.server.host, cfg.server.port)) {
+        Result.Ok(l) => l,
+        Result.Err(e) => {
+            eprint("raymodelgate: cannot listen on ${cfg.server.host}:${cfg.server.port}: ${e}");
+            return 1;
+        },
+    };
+    eprint(
+        "raymodelgate: ${cfg.apps.len()} apps, ${cfg.models.len()} models, on http://${cfg.server.host}:${net.local_port(listener)}"
+    );
+    match (gate.start(cfg, listener, false)) {
+        Result.Ok(_) => 0,
+        Result.Err(e) => {
+            eprint("raymodelgate: " + e);
+            1
+        },
+    }
+}
+
+fn token(app: string) -> int {
+    let t = "rmg_" + hex.hex_encode(crypto.random_bytes(24));
+    print("token for ${app} (give it to the app; it is not stored):");
+    print("  ${t}");
+    print("");
+    print("[apps.${app}]");
+    print("token_sha256 = \"${hex.hex_encode(crypto.sha256(t.to_bytes()))}\"");
+    0
+}
+
+fn dollars(micros: int) -> string {
+    math.format_float((micros as float) / 1000000.0, "f", 4)
+}
+
+fn report(day: string, path: string) -> int {
+    let cfg = match (load(path)) {
+        Result.Ok(c) => c,
+        Result.Err(e) => {
+            eprint(e);
+            return 2;
+        },
+    };
+    let l = match (ledger.start(cfg.server.db)) {
+        Result.Ok(l) => l,
+        Result.Err(e) => {
+            eprint(e);
+            return 1;
+        },
+    };
+    let lines = match (ledger.day_report(l, day)) {
+        Result.Ok(ls) => ls,
+        Result.Err(e) => {
+            eprint(e);
+            return 1;
+        },
+    };
+    ledger.stop(l);
+    print("${day} (UTC)");
+    var total = 0;
+    for x in lines {
+        print(
+            "  ${x.app}  ${x.model}  ${x.requests} req  in ${x.input} cached ${x.cached} write ${x.cache_write} out ${x.output}  ${dollars(x.cost_micros)} USD"
+        );
+        total = total + x.cost_micros;
+    }
+    print("  total ${dollars(total)} USD");
+    0
+}
+
+fn main() -> int {
+    let a = args();
+    if (a.len() == 0) {
+        eprint(USAGE);
+        return 2;
+    }
+    match (a[0]) {
+        "serve" => serve(if (a.len() > 1) { a[1] } else { "raymodelgate.toml" }),
+        "token" => {
+            if (a.len() < 2) {
+                eprint(USAGE);
+                return 2;
+            }
+            token(a[1])
+        },
+        "usage" => {
+            var day = ledger.day_of(time.now());
+            var path = "raymodelgate.toml";
+            var i = 1;
+            while (i < a.len()) {
+                if (a[i] == "--day" && i + 1 < a.len()) {
+                    day = a[i + 1];
+                    i = i + 2;
+                } else {
+                    path = a[i];
+                    i = i + 1;
+                }
+            }
+            report(day, path)
+        },
+        "fake" => {
+            let port = if (a.len() > 1) { parse_int(a[1]).unwrap_or(0) } else { 0 };
+            match (net.tcp_listen("127.0.0.1", port)) {
+                Result.Ok(l) => {
+                    eprint("fake provider on http://127.0.0.1:${net.local_port(l)}");
+                    match (webserver.serve_on(
+                        l,
+                        fn(req: webserver.Request) -> webserver.Response { fakeupstream.handle(req) }
+                    )) {
+                        Result.Ok(_) => 0,
+                        Result.Err(e) => {
+                            eprint(e);
+                            1
+                        },
+                    }
+                },
+                Result.Err(e) => {
+                    eprint("cannot listen: ${e}");
+                    1
+                },
+            }
+        },
+        _ => {
+            eprint(USAGE);
+            2
+        },
+    }
+}

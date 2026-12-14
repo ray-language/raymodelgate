@@ -1,0 +1,192 @@
+//! A model provider that speaks both dialects without a model behind it, for the tests and for
+//! `make demo`. What it does depends only on the model asked for (handlers keep no state):
+//!
+//!   fail-429, fail-500      that status, with the dialect's error body
+//!   anything else           an answer: "echo <model> key=<the credential it got> <the prompt>"
+//!
+//! Fixed usage: Anthropic reports 100 input, 50 cache reads, 10 cache writes and 20 output
+//! tokens; OpenAI 150 prompt tokens (50 of them cached) and 20 completion tokens — the same
+//! reply measured by each provider's own rules. A stream carries the usage only when the request
+//! asked for it (`stream_options.include_usage`), like OpenAI.
+import std/json;
+import std/net;
+import net/webserver;
+from std/json import Json;
+from net/webserver import Request, Response;
+
+fn header(req: Request, name: string) -> string {
+    for (k, v) in req.headers {
+        if (k.to_lower() == name) {
+            return v;
+        }
+    }
+    ""
+}
+
+fn last_user_text(j: Json) -> string {
+    var text = "";
+    for m in json.get_array(j, "messages").unwrap_or([]) {
+        if (json.get_string(m, "role").unwrap_or("") != "user") {
+            continue;
+        }
+        text = match (json.get_string(m, "content")) {
+            Option.Some(s) => s,
+            Option.None => {
+                var parts = "";
+                for block in json.get_array(m, "content").unwrap_or([]) {
+                    parts = parts + json.get_string(block, "text").unwrap_or("");
+                }
+                parts
+            },
+        };
+    }
+    text
+}
+
+fn sse(data: string) -> string {
+    "data: ${data}\n\n"
+}
+
+fn anthropic_event(kind: string, data: string) -> string {
+    "event: ${kind}\ndata: ${data}\n\n"
+}
+
+fn reply(req: Request, anthropic: bool) -> Response {
+    let j = match (json.parse(from_utf8(req.body).unwrap_or(""))) {
+        Result.Ok(j) => j,
+        Result.Err(e) => return webserver.text(400, "bad json: ${e}"),
+    };
+    let model = json.get_string(j, "model").unwrap_or("");
+    let status = match (model) {
+        "fail-429" => 429,
+        "fail-500" => 500,
+        _ => 200,
+    };
+    if (status != 200) {
+        var r = webserver.text(
+            status,
+            if (anthropic) {
+                `{"type":"error","error":{"type":"overloaded_error","message":"fake ${status}"}}`
+            } else {
+                `{"error":{"message":"fake ${status}","type":"server_error"}}`
+            }
+        );
+        r.headers.insert("Content-Type", "application/json");
+        return r;
+    }
+    let key = if (anthropic) {
+        header(req, "x-api-key")
+    } else {
+        header(req, "authorization").strip_prefix("Bearer ").unwrap_or("")
+    };
+    let text = "echo ${model} key=${key} ${last_user_text(j)}";
+    let quoted = json.stringify(Json.JStr(text));
+    let streamed = json.get_bool(j, "stream").unwrap_or(false);
+    if (anthropic && !streamed) {
+        var r = webserver.text(
+            200,
+            `{"id":"msg_fake","type":"message","role":"assistant","model":"${model}","content":[{"type":"text","text":${quoted}}],"stop_reason":"end_turn","usage":{"input_tokens":100,"cache_read_input_tokens":50,"cache_creation_input_tokens":10,"output_tokens":20}}`
+        );
+        r.headers.insert("Content-Type", "application/json");
+        return r;
+    }
+    if (!anthropic && !streamed) {
+        var r = webserver.text(
+            200,
+            `{"id":"chatcmpl-fake","object":"chat.completion","model":"${model}","choices":[{"index":0,"message":{"role":"assistant","content":${quoted}},"finish_reason":"stop"}],"usage":{"prompt_tokens":150,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":50}}}`
+        );
+        r.headers.insert("Content-Type", "application/json");
+        return r;
+    }
+    // A stream: the text in two pieces.
+    let half = text.len() / 2;
+    let a = json.stringify(Json.JStr(text.substring(0, half)));
+    let b = json.stringify(Json.JStr(text.substring(half, text.len())));
+    var events: [string] = [];
+    if (anthropic) {
+        events.push(
+            anthropic_event(
+                "message_start",
+                `{"type":"message_start","message":{"id":"msg_fake","type":"message","role":"assistant","model":"${model}","content":[],"usage":{"input_tokens":100,"cache_read_input_tokens":50,"cache_creation_input_tokens":10,"output_tokens":1}}}`
+            )
+        );
+        events.push(
+            anthropic_event(
+                "content_block_start",
+                `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
+            )
+        );
+        for piece in [a, b] {
+            events.push(
+                anthropic_event(
+                    "content_block_delta",
+                    `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":${piece}}}`
+                )
+            );
+        }
+        events.push(
+            anthropic_event("content_block_stop", `{"type":"content_block_stop","index":0}`)
+        );
+        events.push(
+            anthropic_event(
+                "message_delta",
+                `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`
+            )
+        );
+        events.push(anthropic_event("message_stop", `{"type":"message_stop"}`));
+    } else {
+        for piece in [a, b] {
+            events.push(
+                sse(
+                    `{"id":"chatcmpl-fake","object":"chat.completion.chunk","model":"${model}","choices":[{"index":0,"delta":{"content":${piece}},"finish_reason":null}]}`
+                )
+            );
+        }
+        events.push(
+            sse(
+                `{"id":"chatcmpl-fake","object":"chat.completion.chunk","model":"${model}","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`
+            )
+        );
+        let wants_usage = match (json.member(j, "stream_options")) {
+            Option.Some(o) => json.get_bool(o, "include_usage").unwrap_or(false),
+            Option.None => false,
+        };
+        if (wants_usage) {
+            events.push(
+                sse(
+                    `{"id":"chatcmpl-fake","object":"chat.completion.chunk","model":"${model}","choices":[],"usage":{"prompt_tokens":150,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":50}}}`
+                )
+            );
+        }
+        events.push(sse("[DONE]"));
+    }
+    let ch: Channel<bytes> = Channel.bounded(4);
+    spawn(fn() {
+        for e in events {
+            send(ch, e.to_bytes());
+        }
+        close(ch);
+    });
+    var r = webserver.stream_response(200, ch);
+    r.headers.insert("Content-Type", "text/event-stream");
+    r
+}
+
+/// Routes one request of the fake provider.
+pub fn handle(req: Request) -> Response {
+    match ((req.method, req.path)) {
+        ("POST", "/v1/messages") => reply(req, true),
+        ("POST", "/v1/chat/completions") => reply(req, false),
+        _ => webserver.text(404, "fake upstream: no route for ${req.path}"),
+    }
+}
+
+/// Starts the fake provider on 127.0.0.1 and an ephemeral port, in its own fiber; returns the port.
+pub fn start() -> Result<int, string> {
+    let listener = net.tcp_listen("127.0.0.1", 0)?;
+    let port = net.local_port(listener);
+    spawn(fn() {
+        let _ = webserver.serve_on(listener, fn(req: Request) -> Response { handle(req) });
+    });
+    Result.Ok(port)
+}

@@ -1,0 +1,173 @@
+import settings;
+import redact;
+import usage;
+
+const TOKEN_A: string = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+const TOKEN_B: string = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+fn config_text(extra: string) -> string {
+    `[server]
+port = 0
+
+[upstreams.claude]
+preset = "anthropic"
+
+[upstreams.backup]
+dialect = "anthropic"
+base_url = "https://example.invalid"
+key_env = ""
+
+[upstreams.groq]
+preset = "groq"
+
+[models."claude-opus-5-5"]
+route = ["claude:", "backup:claude-opus-5-5-latest"]
+price_in = 5
+price_out = 25.0
+price_cached = 0.5
+
+[models."gpt-5.1"]
+route = ["groq:openai/gpt-5.1"]
+
+[apps.raycode]
+token_sha256 = "${TOKEN_A}"
+budget_usd = 2.5
+models = ["claude-*"]
+
+[apps.raysurf]
+token_sha256 = "${TOKEN_B}"
+redact = "block"
+${extra}`
+}
+
+@test
+fn parses_a_whole_config() {
+    let c = settings.parse(config_text("")).unwrap();
+    assert_eq(c.server.port, 0);
+    assert_eq(c.server.host, "127.0.0.1");
+    let up = c.upstreams.get("claude").unwrap();
+    assert_eq(up.base_url, "https://api.anthropic.com");
+    assert_eq(up.key_env, "ANTHROPIC_API_KEY");
+    let m = c.models.get("claude-opus-5-5").unwrap();
+    assert_eq(m.dialect, "anthropic");
+    assert_eq(m.route.len(), 2);
+    // An empty model after the colon keeps the name the client asked for.
+    assert_eq(m.route[0].model, "claude-opus-5-5");
+    assert_eq(m.route[1].model, "claude-opus-5-5-latest");
+    assert_eq(m.price_in, 5.0);
+    assert_eq(m.price_cache_write, 6.25);
+    // A model name with dots.
+    let g = c.models.get("gpt-5.1").unwrap();
+    assert_eq(g.dialect, "openai");
+    assert_eq(g.route[0].model, "openai/gpt-5.1");
+    assert_eq(c.apps.len(), 2);
+    assert_eq(c.apps[1].redact, "block");
+    assert_eq(c.apps[1].models, ["*"]);
+}
+
+@test
+fn rejects_bad_configs() {
+    let mixed = config_text(`
+[models.mixed]
+route = ["claude:x", "groq:y"]
+`);
+    assert(settings.parse(mixed).err().unwrap().contains("mixes dialects"));
+    let unknown = config_text(`
+[models.lost]
+route = ["nowhere:x"]
+`);
+    assert(settings.parse(unknown).err().unwrap().contains("unknown upstream 'nowhere'"));
+    let shared = config_text(`
+[apps.copycat]
+token_sha256 = "${TOKEN_A}"
+`);
+    assert(settings.parse(shared).err().unwrap().contains("share a token"));
+    let short = config_text(`
+[apps.short]
+token_sha256 = "abc"
+`);
+    assert(settings.parse(short).err().unwrap().contains("64 hex"));
+}
+
+@test
+fn model_patterns() {
+    let c = settings.parse(config_text("")).unwrap();
+    let a = settings.app_by_token(c, TOKEN_A).unwrap();
+    assert(settings.allowed(a, "claude-opus-5-5"));
+    assert(!settings.allowed(a, "gpt-5.1"));
+    assert(settings.admits("*", "anything"));
+    assert(!settings.admits("gpt-5", "gpt-5.1"));
+    assert(settings.app_by_token(c, "c" + TOKEN_A.substring(1, 64)).is_none());
+}
+
+@test
+fn redacts_secrets() {
+    let pem = "-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEA\\n-----END RSA PRIVATE KEY-----";
+    let text = `{"messages":[{"role":"user","content":"my key is sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345 and ${pem} and AKIAABCDEFGHIJKLMNOP."}]}`;
+    let s = redact.scan(text);
+    assert_eq(s.kinds, ["private-key", "anthropic-key", "aws-access-key"]);
+    assert(
+        s.text.contains(
+            "my key is [REDACTED:anthropic-key] and [REDACTED:private-key] and [REDACTED:aws-access-key]."
+        )
+    );
+    // Still JSON.
+    assert(s.text.ends_with(`"}]}`));
+}
+
+@test
+fn leaves_ordinary_text_alone() {
+    let text = `{"messages":[{"role":"user","content":"the sk- prefix and AKIA alone, ghp_short"}]}`;
+    let s = redact.scan(text);
+    assert_eq(s.kinds.len(), 0);
+    assert_eq(s.text, text);
+}
+
+@test
+fn anthropic_usage_keeps_cache_writes() {
+    let body = `{"id":"m","type":"message","role":"assistant","model":"x","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":100,"cache_read_input_tokens":50,"cache_creation_input_tokens":10,"output_tokens":20}}`;
+    let t = usage.of_body("anthropic", body);
+    assert_eq(t.input, 100);
+    assert_eq(t.cached, 50);
+    assert_eq(t.cache_write, 10);
+    assert_eq(t.output, 20);
+    // 100 × 5 + 50 × 0.5 + 10 × 6.25 + 20 × 25 = 1087.5 → 1088 millionths.
+    assert_eq(usage.cost_micros(t, 5.0, 25.0, 0.5, 6.25), 1088);
+}
+
+@test
+fn openai_usage_takes_the_cache_out_of_the_input() {
+    let body = `{"id":"c","object":"chat.completion","model":"x","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":150,"completion_tokens":20,"prompt_tokens_details":{"cached_tokens":50}}}`;
+    let t = usage.of_body("openai", body);
+    assert_eq(t.input, 100);
+    assert_eq(t.cached, 50);
+    assert_eq(t.cache_write, 0);
+    assert_eq(t.output, 20);
+}
+
+@test
+fn a_stream_is_metered_event_by_event() {
+    let m = usage.meter("anthropic");
+    usage.absorb(
+        m,
+        `{"type":"message_start","message":{"id":"m","type":"message","role":"assistant","model":"x","content":[],"usage":{"input_tokens":100,"cache_read_input_tokens":50,"cache_creation_input_tokens":10,"output_tokens":1}}}`
+    );
+    usage.absorb(
+        m,
+        `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
+    );
+    usage.absorb(
+        m,
+        `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hi"}}`
+    );
+    usage.absorb(
+        m,
+        `{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`
+    );
+    let t = usage.tokens(m);
+    assert_eq(t.input, 100);
+    assert_eq(t.cached, 50);
+    assert_eq(t.cache_write, 10);
+    assert_eq(t.output, 20);
+}
